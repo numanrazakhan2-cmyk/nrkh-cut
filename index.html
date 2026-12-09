@@ -114,9 +114,9 @@ let audioContext = null;
 let mediaSource = null;
 let audioDestination = null;
 
-const FPS = 24;
-const MAX_WIDTH = 960;
-const VIDEO_BITRATE = 2000000;
+const FPS = 30;
+const MAX_WIDTH = 1280;
+const VIDEO_BITRATE = 3000000;
 const AUDIO_BITRATE = 128000;
 
 function setStatus(message){
@@ -295,6 +295,8 @@ function seekVideo(time){
 
 function getSupportedFormat(){
 
+ if(!window.MediaRecorder.isTypeSupported)return null;
+
  const formats = [
   "video/webm;codecs=vp8,opus",
   "video/webm;codecs=vp8",
@@ -337,42 +339,213 @@ async function exportVideo(){
  let canvasStream = null;
  let videoTrack = null;
  let recorder = null;
+ let frameCallbackId = null;
  let animationId = null;
+ let endCheckTimer = null;
 
  let failed = false;
- let finished = false;
- let lastFrameTime = 0;
+ let stopping = false;
+ let cleaned = false;
+ let recordingStarted = false;
 
  const chunks = [];
 
+ const originalPlaybackRate = video.playbackRate;
+
+ let mimeType = null;
+
  function cleanup(){
 
-  if(finished)return;
-  finished = true;
+  if(cleaned)return;
+  cleaned = true;
+
+  if(endCheckTimer !== null){
+   clearInterval(endCheckTimer);
+  }
 
   if(animationId !== null){
    cancelAnimationFrame(animationId);
   }
 
-  // Stop only the canvas video track.
-  // Keep the audio track available for the next export.
+  if(frameCallbackId !== null &&
+     video.cancelVideoFrameCallback){
+   video.cancelVideoFrameCallback(frameCallbackId);
+  }
 
-  if(videoTrack){
-   videoTrack.stop();
+  video.pause();
+  video.playbackRate = originalPlaybackRate;
+
+  if(canvasStream){
+   canvasStream.getTracks().forEach(track=>{
+    track.stop();
+   });
   }
 
   exportBtn.disabled = false;
  }
 
  function showFailure(message){
+
+  if(failed || cleaned)return;
+
   failed = true;
   setStatus("Export error: "+message);
 
   if(recorder && recorder.state !== "inactive"){
-   recorder.stop();
+   try{
+    recorder.stop();
+   }catch(error){
+    cleanup();
+   }
   }else{
    cleanup();
   }
+ }
+
+ function finishRecording(){
+
+  if(stopping || failed || cleaned)return;
+
+  stopping = true;
+
+  if(endCheckTimer !== null){
+   clearInterval(endCheckTimer);
+   endCheckTimer = null;
+  }
+
+  video.pause();
+
+  if(frameCallbackId !== null &&
+     video.cancelVideoFrameCallback){
+   video.cancelVideoFrameCallback(frameCallbackId);
+   frameCallbackId = null;
+  }
+
+  if(animationId !== null){
+   cancelAnimationFrame(animationId);
+   animationId = null;
+  }
+
+  if(recorder && recorder.state !== "inactive"){
+   try{
+    recorder.stop();
+   }catch(error){
+    showFailure(error.message);
+   }
+  }
+ }
+
+ function drawFrame(){
+
+  if(failed || cleaned || stopping)return;
+
+  const ctx = canvasStream._nrkhContext;
+
+  ctx.fillStyle = "black";
+  ctx.fillRect(0,0,ctx.canvas.width,ctx.canvas.height);
+
+  ctx.filter = currentFilter;
+
+  if(video.readyState >= 2){
+   ctx.drawImage(
+    video,
+    0,
+    0,
+    ctx.canvas.width,
+    ctx.canvas.height
+   );
+  }
+
+  ctx.filter = "none";
+
+  const text = document.getElementById("overlay").textContent;
+
+  if(text){
+
+   const fontSize = Math.max(
+    20,
+    Math.floor(ctx.canvas.width/22)
+   );
+
+   ctx.font = "bold "+fontSize+"px Arial";
+   ctx.textAlign = "center";
+   ctx.textBaseline = "bottom";
+   ctx.fillStyle = "white";
+   ctx.shadowColor = "black";
+   ctx.shadowBlur = 5;
+
+   ctx.fillText(
+    text,
+    ctx.canvas.width/2,
+    ctx.canvas.height-25,
+    ctx.canvas.width-40
+   );
+
+   ctx.shadowBlur = 0;
+  }
+
+  if(videoTrack && videoTrack.requestFrame){
+   videoTrack.requestFrame();
+  }
+ }
+
+ function startFrameLoop(){
+
+  // Use the video's actual decoded frames when supported.
+
+  if(video.requestVideoFrameCallback){
+
+   const onVideoFrame = ()=>{
+
+    if(failed || cleaned || stopping)return;
+
+    drawFrame();
+
+    if(video.currentTime >= e || video.ended){
+     finishRecording();
+     return;
+    }
+
+    frameCallbackId =
+     video.requestVideoFrameCallback(onVideoFrame);
+   };
+
+   frameCallbackId =
+    video.requestVideoFrameCallback(onVideoFrame);
+
+  }else{
+
+   // Fallback for browsers without requestVideoFrameCallback.
+
+   let lastFrameTime = 0;
+
+   function onAnimationFrame(timestamp){
+
+    if(failed || cleaned || stopping)return;
+
+    if(timestamp-lastFrameTime >= 1000/FPS){
+     lastFrameTime = timestamp;
+     drawFrame();
+    }
+
+    if(video.currentTime >= e || video.ended){
+     finishRecording();
+     return;
+    }
+
+    animationId = requestAnimationFrame(onAnimationFrame);
+   }
+
+   animationId = requestAnimationFrame(onAnimationFrame);
+  }
+
+  // Extra end check in case the final video frame callback is delayed.
+
+  endCheckTimer = setInterval(()=>{
+   if(video.currentTime >= e || video.ended){
+    finishRecording();
+   }
+  },50);
  }
 
  try{
@@ -381,16 +554,11 @@ async function exportVideo(){
 
   video.pause();
   stopAt = null;
-
-  // Setup audio
+  video.playbackRate = 1;
 
   const audioTracks = await setupAudio();
 
-  // Move video to selected start time
-
   await seekVideo(s);
-
-  // Create lightweight canvas
 
   const scale = Math.min(1,MAX_WIDTH/video.videoWidth);
 
@@ -406,38 +574,53 @@ async function exportVideo(){
    Math.floor(video.videoHeight*scale/2)*2
   );
 
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d",{
+   alpha:false
+  });
 
   if(!ctx){
    throw new Error("Canvas could not be created.");
   }
 
-  // Capture at 24 FPS
+  // Keep canvas context available to the drawing function.
 
-  canvasStream = canvas.captureStream(FPS);
+  const captureFPS = FPS;
+
+  // Manual frame capture is used when supported.
+  // Otherwise, use browser-managed capture at 30 FPS.
+
+  canvasStream = canvas.captureStream(0);
 
   videoTrack = canvasStream.getVideoTracks()[0];
 
-  // Add audio
+  if(!videoTrack || !videoTrack.requestFrame){
+
+   if(canvasStream){
+    canvasStream.getTracks().forEach(track=>track.stop());
+   }
+
+   canvasStream = canvas.captureStream(captureFPS);
+   videoTrack = canvasStream.getVideoTracks()[0];
+  }
+
+  // Store drawing context for the frame renderer.
+
+  canvasStream._nrkhContext = ctx;
 
   audioTracks.forEach(track=>{
    canvasStream.addTrack(track);
   });
 
-  // Check recording format
-
-  const mimeType = getSupportedFormat();
+  mimeType = getSupportedFormat();
 
   if(!mimeType){
    throw new Error("WebM recording is not supported.");
   }
 
-  // Recorder options
-
-  let options = {
-   mimeType: mimeType,
-   videoBitsPerSecond: VIDEO_BITRATE,
-   audioBitsPerSecond: AUDIO_BITRATE
+  const options = {
+   mimeType:mimeType,
+   videoBitsPerSecond:VIDEO_BITRATE,
+   audioBitsPerSecond:AUDIO_BITRATE
   };
 
   try{
@@ -448,16 +631,12 @@ async function exportVideo(){
    });
   }
 
-  // Collect recorded data
-
   recorder.ondataavailable = event=>{
 
-   if(event.data && event.data.size > 0){
+   if(event.data && event.data.size>0){
     chunks.push(event.data);
    }
   };
-
-  // Recording error
 
   recorder.onerror = event=>{
 
@@ -468,8 +647,6 @@ async function exportVideo(){
    showFailure(message);
   };
 
-  // Recording complete
-
   recorder.onstop = ()=>{
 
    if(failed){
@@ -477,19 +654,17 @@ async function exportVideo(){
     return;
    }
 
-   if(chunks.length === 0){
-    setStatus("No video data was recorded.");
-    cleanup();
-    return;
-   }
-
    try{
 
+    if(chunks.length===0){
+     throw new Error("No video data was recorded.");
+    }
+
     const blob = new Blob(chunks,{
-     type: recorder.mimeType || mimeType
+     type:recorder.mimeType || mimeType
     });
 
-    if(blob.size === 0){
+    if(blob.size===0){
      throw new Error("Exported video is empty.");
     }
 
@@ -523,106 +698,32 @@ async function exportVideo(){
    cleanup();
   };
 
-  // Draw video frame
+  // Draw the first frame before recording starts.
 
-  function drawFrame(timestamp){
-
-   if(failed || finished)return;
-
-   if(timestamp-lastFrameTime >= 1000/FPS){
-
-    lastFrameTime = timestamp;
-
-    ctx.fillStyle = "black";
-    ctx.fillRect(0,0,canvas.width,canvas.height);
-
-    ctx.filter = currentFilter;
-
-    if(video.readyState >= 2){
-     ctx.drawImage(
-      video,
-      0,
-      0,
-      canvas.width,
-      canvas.height
-     );
-    }
-
-    ctx.filter = "none";
-
-    // Draw overlay text
-
-    const text = document.getElementById("overlay").textContent;
-
-    if(text){
-
-     const fontSize = Math.max(
-      20,
-      Math.floor(canvas.width/22)
-     );
-
-     ctx.font = "bold "+fontSize+"px Arial";
-     ctx.textAlign = "center";
-     ctx.textBaseline = "bottom";
-     ctx.fillStyle = "white";
-     ctx.shadowColor = "black";
-     ctx.shadowBlur = 5;
-
-     ctx.fillText(
-      text,
-      canvas.width/2,
-      canvas.height-25,
-      canvas.width-40
-     );
-
-     ctx.shadowBlur = 0;
-    }
-   }
-
-   if(video.currentTime >= e || video.ended){
-    finishRecording();
-    return;
-   }
-
-   animationId = requestAnimationFrame(drawFrame);
-  }
-
-  function finishRecording(){
-
-   if(finished || failed)return;
-
-   video.pause();
-
-   if(recorder && recorder.state !== "inactive"){
-    recorder.stop();
-   }
-  }
-
-  // Start recording
+  drawFrame();
 
   recorder.start(1000);
+  recordingStarted = true;
 
   setStatus("Exporting video... Please wait.");
 
-  // Start playback
-
   await video.play();
 
-  // Begin drawing
-
-  animationId = requestAnimationFrame(drawFrame);
+  startFrameLoop();
 
  }catch(error){
 
   console.error("NRKH CUT Export:",error);
 
   showFailure(error.message || "Something went wrong.");
+
+  if(!recordingStarted){
+   cleanup();
+  }
  }
 }
 
 exportBtn.addEventListener("click",exportVideo);
-
-// Clean up old video URL when page closes
 
 window.addEventListener("beforeunload",()=>{
  if(videoURL){
